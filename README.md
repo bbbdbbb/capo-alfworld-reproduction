@@ -10,7 +10,7 @@
 
 准备机需有 Git、curl、GNU coreutils 和可创建 `venv` 的 Python 3.10。若解释器名称或路径不同，设置 `CAPO_TRAIN_PYTHON=/path/to/python3.10`。构建离线 wheelhouse 时还需要能编译本地扩展的 Linux 工具链。使用调度器时，在 GPU 分配中执行 GPU 预检。
 
-仓库是私有的。仓库所有者先给合作者访问权限，合作者用自己已有权限的 GitHub 凭据克隆。以下以持久存储 `/data/$USER` 为例，各节点都用同一份仓库提交。
+仓库公开，合作者可以直接克隆。以下以持久存储 `/data/$USER` 为例，各节点都用同一份仓库提交。
 
 ```bash
 mkdir -p "/data/$USER"
