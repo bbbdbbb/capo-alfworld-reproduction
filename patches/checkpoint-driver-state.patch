@@ -1,0 +1,66 @@
+diff --git a/verl/verl/trainer/ppo/ray_trainer.py b/verl/verl/trainer/ppo/ray_trainer.py
+index 69767c4..e212237 100755
+--- a/verl/verl/trainer/ppo/ray_trainer.py
++++ b/verl/verl/trainer/ppo/ray_trainer.py
+@@ -20,6 +20,7 @@ This trainer supports model-agonistic model initialization with huggingface
+ 
+ import json
+ import os
++import random
+ import uuid
+ from collections import defaultdict
+ from copy import deepcopy
+@@ -987,6 +988,19 @@ class RayPPOTrainer:
+         dataloader_local_path = os.path.join(local_global_step_folder, "data.pt")
+         dataloader_state_dict = self.train_dataloader.state_dict()
+         torch.save(dataloader_state_dict, dataloader_local_path)
++        if self.config.trainer.get("save_driver_rng", False):
++            torch.save(
++                {
++                    "version": 1,
++                    "global_step": self.global_steps,
++                    "rng": {
++                        "cpu": torch.get_rng_state(),
++                        "numpy": np.random.get_state(),
++                        "random": random.getstate(),
++                    },
++                },
++                os.path.join(local_global_step_folder, "driver_state.pt"),
++            )
+ 
+         # latest checkpointed iteration tracker (for atomic usage)
+         if (
+@@ -1001,8 +1015,12 @@ class RayPPOTrainer:
+         local_latest_checkpointed_iteration = os.path.join(
+             self.config.trainer.default_local_dir, "latest_checkpointed_iteration.txt"
+         )
+-        with open(local_latest_checkpointed_iteration, "w") as f:
++        pending_tracker = local_latest_checkpointed_iteration + ".tmp"
++        with open(pending_tracker, "w", encoding="ascii") as f:
+             f.write(str(self.global_steps))
++            f.flush()
++            os.fsync(f.fileno())
++        os.replace(pending_tracker, local_latest_checkpointed_iteration)
+ 
+     def _load_checkpoint(self):
+         if self.config.trainer.resume_mode == "disable":
+@@ -1061,6 +1079,19 @@ class RayPPOTrainer:
+         else:
+             print(f"Warning: No dataloader state found at {dataloader_local_path}, will start from scratch")
+ 
++        if self.config.trainer.get("save_driver_rng", False):
++            driver_state_path = os.path.join(global_step_folder, "driver_state.pt")
++            if not os.path.isfile(driver_state_path):
++                print(f"Warning: No driver RNG state found at {driver_state_path}")
++                return
++            driver_state = torch.load(driver_state_path, map_location="cpu", weights_only=False)
++            if driver_state.get("version") != 1 or driver_state.get("global_step") != self.global_steps:
++                raise ValueError(f"Invalid driver RNG state for step {self.global_steps}: {driver_state_path}")
++            rng = driver_state["rng"]
++            random.setstate(rng["random"])
++            np.random.set_state(rng["numpy"])
++            torch.set_rng_state(rng["cpu"])
++
+     def _start_profiling(self, do_profile: bool) -> None:
+         """Start profiling for all worker groups if profiling is enabled."""
+         if do_profile:

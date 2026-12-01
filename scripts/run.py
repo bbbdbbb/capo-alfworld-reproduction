@@ -12,6 +12,8 @@ import signal
 import subprocess
 import sys
 
+from checkpoints import CHECKPOINT_SCHEMA, STATE_CONTENTS, explicit_checkpoint, latest_checkpoint
+
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 GPU_COUNT = 8
@@ -55,12 +57,16 @@ def parse_args():
     parser.add_argument("action", choices=("config", "smoke", "train", "eval"))
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="project root with src, envs, models, data")
     parser.add_argument("--run-name", help="unique directory name below ROOT/runs")
-    parser.add_argument("--micro-batch", type=int, choices=(1, 2, 4), default=1, help="per-GPU training micro-batch")
-    parser.add_argument("--resume-from", type=Path, help="eight-rank global_step_N directory for train")
+    parser.add_argument("--micro-batch", type=int, choices=(1, 2, 4),
+                        help="per-GPU training micro-batch, inherited on resume or 1 on a fresh run")
+    resume = parser.add_mutually_exclusive_group()
+    resume.add_argument("--resume-from", type=Path, help="eight-rank global_step_N directory for train")
+    resume.add_argument("--resume-latest", type=Path, metavar="RUN_DIR",
+                        help="latest verified committed checkpoint from a production run")
     parser.add_argument("--checkpoint", type=Path, help="eight-rank global_step_200 directory for eval")
     args = parser.parse_args()
-    if args.resume_from is not None and args.action != "train":
-        parser.error("--resume-from is valid only with train")
+    if (args.resume_from is not None or args.resume_latest is not None) and args.action != "train":
+        parser.error("--resume-from and --resume-latest are valid only with train")
     if (args.checkpoint is not None) != (args.action == "eval"):
         parser.error("eval requires --checkpoint; the flag is valid only with eval")
     if args.run_name is None:
@@ -69,29 +75,6 @@ def parse_args():
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.run_name):
         parser.error("--run-name must start with a letter or digit and contain only letters, digits, dots, _ or -")
     return args
-
-
-def checkpoint_step(source, method, eval_only):
-    match = re.fullmatch(r"global_step_([1-9][0-9]*)", source.name)
-    if not match:
-        raise ValueError(f"Expected a global_step_N directory, got {source}")
-    step = int(match[1])
-    if eval_only and step != TOTAL_STEPS:
-        raise ValueError(f"Evaluation expects global_step_{TOTAL_STEPS}, got global_step_{step}")
-    if not eval_only and step >= TOTAL_STEPS:
-        raise ValueError(f"Training can resume only from checkpoints earlier than step {TOTAL_STEPS}")
-    roles = ("actor",) if method == "grpo" else ("actor", "critic")
-    files = [source / "data.pt"]
-    files += [
-        source / role / f"{component}_world_size_{GPU_COUNT}_rank_{rank}.pt"
-        for role in roles
-        for component in ("model", "optim", "extra_state")
-        for rank in range(GPU_COUNT)
-    ]
-    missing = next((path for path in files if not path.is_file() or path.stat().st_size == 0), None)
-    if missing is not None:
-        raise ValueError(f"Missing eight-rank checkpoint shard or data state: {missing}")
-    return step
 
 
 def hydra_settings(args, root, source, run, checkpoint, restored_step):
@@ -136,6 +119,9 @@ def hydra_settings(args, root, source, run, checkpoint, restored_step):
         "actor_rollout_ref.actor.loss_agg_mode": "seq-mean-token-mean",
         "actor_rollout_ref.actor.optim.lr": 1e-6,
         "actor_rollout_ref.actor.optim.override_optimizer_config": {"foreach": False},
+        "actor_rollout_ref.actor.checkpoint.save_contents": list(STATE_CONTENTS),
+        "actor_rollout_ref.actor.checkpoint.load_contents": list(STATE_CONTENTS),
+        "actor_rollout_ref.actor.checkpoint.async_save": False,
         "actor_rollout_ref.actor.fsdp_config.param_offload": True,
         "actor_rollout_ref.actor.fsdp_config.optimizer_offload": True,
         "actor_rollout_ref.ref.fsdp_config.param_offload": True,
@@ -181,6 +167,7 @@ def hydra_settings(args, root, source, run, checkpoint, restored_step):
         "trainer.max_critic_ckpt_to_keep": 2,
         "trainer.resume_mode": "resume_path" if checkpoint else "disable",
         "trainer.del_local_ckpt_after_load": False,
+        "+trainer.save_driver_rng": True,
         "trainer.project_name": "ALFWorld_ARFT",
         "trainer.experiment_name": run.name,
         "trainer.logger": ["console", "tensorboard"],
@@ -207,6 +194,8 @@ def hydra_settings(args, root, source, run, checkpoint, restored_step):
             "critic.data_loader_seed": SEED,
             "critic.optim.lr": 1e-5,
             "critic.optim.override_optimizer_config": {"foreach": False},
+            "critic.checkpoint.save_contents": list(STATE_CONTENTS),
+            "critic.checkpoint.load_contents": list(STATE_CONTENTS),
         })
     if checkpoint:
         settings["trainer.resume_from_path"] = str(checkpoint)
@@ -327,20 +316,40 @@ def interrupt(signum, _frame):
     raise KeyboardInterrupt(signum)
 
 
+def resolve_checkpoint(args):
+    if args.resume_latest is not None:
+        return latest_checkpoint(args.resume_latest, args.method, SEED, GPU_COUNT, TOTAL_STEPS)
+    path = args.checkpoint or args.resume_from
+    if path is not None:
+        return explicit_checkpoint(path, args.method, SEED, GPU_COUNT, TOTAL_STEPS, eval_only=args.action == "eval")
+    return None
+
+
 def main():
     args = parse_args()
     root = args.root.resolve()
     source = root / "src/CAPO"
     run = root / "runs" / args.run_name
     python = root / "envs/train/bin/python"
-    checkpoint = args.checkpoint or args.resume_from
-    checkpoint = checkpoint.resolve() if checkpoint else None
     try:
+        resumed = resolve_checkpoint(args)
+        restored_step = resumed.step if resumed else 0
+        checkpoint = resumed.checkpoint if resumed else None
+        parent_metadata = (resumed.parent_metadata or {}) if resumed else {}
+        inherited_micro_batch = parent_metadata.get("micro_batch")
+        if args.micro_batch is None:
+            args.micro_batch = inherited_micro_batch or 1
+        elif inherited_micro_batch is not None and args.micro_batch != inherited_micro_batch:
+            print(f"Checkpoint used micro-batch {inherited_micro_batch}; using explicit {args.micro_batch}.",
+                  file=sys.stderr)
+        if resumed:
+            for note in resumed.notes:
+                print(f"Resume: {note}", file=sys.stderr)
+            print(f"Using checkpoint {checkpoint} at step {restored_step}.", flush=True)
         if not python.is_file():
             raise ValueError(f"Training Python is missing at {python}. Run the project environment setup first.")
         if not (source / "arft/main_agent_ppo.py").is_file():
             raise ValueError(f"CAPO source is missing at {source}. Run the project source setup first.")
-        restored_step = checkpoint_step(checkpoint, args.method, args.action == "eval") if checkpoint else 0
         env = environment(root, source, run)
         command = [str(python), "-B", "-m", "arft.main_agent_ppo"]
         command += hydra_settings(args, root, source, run, checkpoint, restored_step)
@@ -377,13 +386,24 @@ def main():
         return 2
 
     started_at = utc_now()
+    parent_run = (resumed.selected_from_run or resumed.parent_run) if resumed else None
+    ancestry = parent_metadata.get("resume_ancestry", [])
+    if not isinstance(ancestry, list):
+        ancestry = []
+    ancestry = [entry for entry in ancestry if isinstance(entry, str)]
+    if parent_run is not None:
+        ancestry.append(str(parent_run))
     (run / "resolved.yaml").write_text(resolved.stdout, encoding="utf-8")
     json_write(run / "run.json", {
         "method": args.method, "action": args.action, "seed": SEED,
+        "world_size": GPU_COUNT, "checkpoint_schema": CHECKPOINT_SCHEMA,
         "started_at": started_at, "root": str(root), "source": str(source),
         "cuda_visible_devices": env.get("CUDA_VISIBLE_DEVICES"), "gpus": devices,
         "micro_batch": args.micro_batch, "checkpoint": str(checkpoint) if checkpoint else None,
-        "restored_step": restored_step, "command": command,
+        "restored_step": restored_step,
+        "parent_run": str(parent_run) if parent_run else None,
+        "checkpoint_run": str(resumed.parent_run) if resumed and resumed.parent_run else None,
+        "resume_ancestry": ancestry, "command": command,
     })
     (run / "pid.txt").write_text(f"{os.getpid()}\n", encoding="utf-8")
     print(f"Run directory {run}. Log {run / 'train.log'}", flush=True)

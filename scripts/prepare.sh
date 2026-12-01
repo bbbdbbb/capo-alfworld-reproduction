@@ -14,6 +14,7 @@ source_revision="175e6b6af4d452bc05d3ed548c3be36234711642"
 model_revision="70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
 data_revision="5559836557a4d5ca8ce4cd2f747bdb1eb61c5"
 source_patch="$package/patches/capo-v5-alfworld.patch"
+checkpoint_patch="$package/patches/checkpoint-driver-state.patch"
 torch_wheel="torch-2.8.0-cp310-cp310-manylinux_2_28_x86_64.whl"
 vllm_wheel="vllm-0.11.0-cp38-abi3-manylinux1_x86_64.whl"
 flash_wheel="flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp310-cp310-linux_x86_64.whl"
@@ -60,11 +61,13 @@ check_source() {
     [[ -d "$source_dir/.git" ]] || fail 'Run the source phase before preparing the training environment.'
     [[ "$(git -C "$source_dir" rev-parse HEAD)" == "$source_revision" ]] || fail "Expected upstream revision $source_revision in $source_dir."
     git -C "$source_dir" apply --reverse --check "$source_patch" || fail 'The pinned ALFWorld patch is missing or no longer applies in reverse.'
+    git -C "$source_dir" apply --reverse --check "$checkpoint_patch" || fail 'Run the source phase to apply the checkpoint patch.'
 }
 
 prepare_source() {
     local upstream="${CAPO_SOURCE_BUNDLE:-https://github.com/AgentR1/CAPO.git}"
     [[ -f "$source_patch" ]] || fail "Missing patch: $source_patch"
+    [[ -f "$checkpoint_patch" ]] || fail "Missing patch: $checkpoint_patch"
     if [[ ! -e "$source_dir" ]]; then
         if [[ "$offline" == 1 && ! -f "${CAPO_SOURCE_BUNDLE:-}" ]]; then
             fail 'Provide CAPO_SOURCE_BUNDLE or place the pinned upstream Git checkout at src/CAPO.'
@@ -84,10 +87,13 @@ prepare_source() {
     fi
     [[ -d "$source_dir/.git" && "$(git -C "$source_dir" rev-parse HEAD)" == "$source_revision" ]] \
         || fail "Expected a Git checkout at revision $source_revision in $source_dir."
-    if ! git -C "$source_dir" apply --reverse --check "$source_patch" 2>/dev/null; then
-        git -C "$source_dir" apply --check "$source_patch"
-        git -C "$source_dir" apply "$source_patch"
-    fi
+    local patch
+    for patch in "$source_patch" "$checkpoint_patch"; do
+        if ! git -C "$source_dir" apply --reverse --check "$patch" 2>/dev/null; then
+            git -C "$source_dir" apply --check "$patch"
+            git -C "$source_dir" apply "$patch"
+        fi
+    done
     check_source
     printf 'Source ready at %s\n' "$source_dir"
 }

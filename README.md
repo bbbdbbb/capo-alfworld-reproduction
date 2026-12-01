@@ -106,7 +106,7 @@ CAPO_OFFLINE=1 CAPO_WHEELHOUSE=/data/user/capo-wheels bash scripts/prepare.sh en
 
 ### 40 GiB 实卡验收
 
-启动器默认 actor/critic **每卡 micro-batch 1**，可通过 `--micro-batch 2` 或 `--micro-batch 4` 提升。GRPO 没有 critic。原四张 A800 80 GiB 的 CAPO 试验通过真实预留把每卡可用量压到约 39 GiB，完成了训练和存盘。在 `4/4` 的较长训练中，整卡采样最高 34.33 GiB，PyTorch 预留高水位报告过 43.29 GiB。八张 40 GiB 实卡需要重新验收。每组先用正式长度和 128 条轨迹运行一完整步，核对 rollout、有限损失与梯度、显存高水位、OOM 日志和可读检查点。若做吞吐对比，三组使用经过各自验收的相同 micro-batch，记录实际配置。
+启动器默认 actor/critic **每卡 micro-batch 1**，可通过 `--micro-batch 2` 或 `--micro-batch 4` 提升。GRPO 没有 critic。原四张 A800 80 GiB 的 CAPO 试验通过真实预留把每卡可用量压到约 39 GiB，完成了训练和存盘。`4/4` 跑到第 30 步时，扣除预留后的整卡采样最高 **36.57 GiB**，PyTorch 分配和预留高水位分别为 **40.55 GiB** 和 **45.54 GiB**。八张 40 GiB 实卡需要重新验收。每组先用正式长度和 128 条轨迹运行一完整步，核对 rollout、有限损失与梯度、显存高水位、OOM 日志和可读检查点。实卡 `4/4` 短跑通过后可用相同配置提交正式训练。若做吞吐对比，三组使用经过各自验收的相同 micro-batch，记录实际配置。
 
 ## 4. 配置检查和短跑
 
@@ -158,18 +158,26 @@ squeue -u "$USER"
 
 传给 Slurm 和启动器的 GPU 是每个作业的 **8 张**，三组并行总共 **24 张**。同一节点的八张卡一并归对应作业使用。
 
-### 中断后恢复
+### 保存权重和训练状态，断点续训
 
-从该组最新已写完的 `global_step_N` 恢复并使用新运行名。继续同一方法、硬件卡数和已验收微批配置。旧段的评测和 TensorBoard 随后与新段合并。例如从 CAPO 第 25 步恢复：
+已有本仓库旧版本的合作者，更新仓库后先运行 `bash scripts/prepare.sh source`，补齐检查点驱动状态补丁。此步骤可重复执行。
+
+每次存盘同步写入 actor 权重、优化器、学习率调度器和各 rank 的 Python、NumPy、PyTorch CPU/GPU 随机状态。CAPO 和 PPO 同时保存 critic 的对应分片。`data.pt` 保存数据加载进度，`driver_state.pt` 保存训练驱动步号和 CPU 随机状态。全部写入成功后，才原子替换 `latest_checkpointed_iteration.txt`。最近一次存盘后尚在执行的训练步会在续训时重跑，vLLM 独立采样状态随引擎重建。
+
+续跑用新运行名。`--resume-latest` 会校验已提交的八卡分片及训练状态，跳过未提交或损坏的检查点，并默认沿用原来的 micro-batch。续训从完成步的下一步开始，保留原来的 200 步总预算。旧段和新段的评测日志可在出图时合并。以下以 CAPO 为例，PPO 和 GRPO 使用各自的作业目录。
 
 ```bash
-cat runs/capo-s41/checkpoints/latest_checkpointed_iteration.txt
 "$PWD/envs/train/bin/python" scripts/run.py capo train \
-  --run-name capo-s41-resume25 --micro-batch 1 \
+  --run-name capo-s41-resume \
+  --resume-latest "$PWD/runs/capo-s41"
+
+# 也可明确选择一个已提交的检查点
+"$PWD/envs/train/bin/python" scripts/run.py capo train \
+  --run-name capo-s41-from25 \
   --resume-from "$PWD/runs/capo-s41/checkpoints/global_step_25"
 ```
 
-四卡检查点的 FSDP 分片与八卡拓扑有差异。此交接的三个八卡作业从同一基础权重开始，各自只恢复本组已经写好的八卡检查点。
+恢复时使用同一方法、八卡拓扑、基础模型、数据版本和 seed。旧版八卡检查点可以恢复已保存的状态，训练驱动随机状态从新版写入的检查点起才有记录。四卡检查点的 FSDP 分片与八卡拓扑有差异，此交接的三个八卡作业从同一基础权重开始。检查点用于恢复完整训练，仅模型权重则用于初始化。只恢复本团队可信的检查点。
 
 ## 6. 最终测试、打分和图表
 
@@ -206,6 +214,40 @@ python tools/report.py \
 ```
 
 交回结果时保留实际 Hydra 配置、仓库提交、模型和数据 revision、训练及评测日志、最终检查点步号、各 split 分母，以及图表源 CSV。初次提交的代码和文档包含操作入口，正式实验结果由三组训练产出。
+
+## 7. 发布结果到魔搭社区
+
+私有结果库已设为 `bbbdbbb/capo-alfworld-results`。合作者需要由仓库所有者授予写入权限。GitHub 公开代码和文档，训练结果放在魔搭的私有数据集仓库中。[魔搭结果库](https://modelscope.cn/datasets/bbbdbbb/capo-alfworld-results) · [ModelScope Hub SDK](https://github.com/modelscope/modelscope_hub)
+
+在能连到魔搭的汇总机执行。发布工具在独立环境安装，使用 SDK 登录或本地的 `MODELSCOPE_API_TOKEN` 环境变量。令牌由操作者通过安全提示或凭据管理器提供。
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r config/modelscope-publish-requirements.txt
+.venv/bin/ms-hub login
+```
+
+先用上节 `report.py` 生成统计表，再生成本地发布草稿。把每组的续训段也按顺序作为 `--run` 传入。`--config` 可选，用于记录生效参数。
+
+```bash
+PUB=.venv/bin/python
+STAGE=reports/publish-native-8x40-s41
+
+"$PUB" tools/publish_modelscope.py prepare \
+  --reports reports/alfworld-s41 \
+  --run CAPO=runs/capo-s41 --run PPO=runs/ppo-s41 --run GRPO=runs/grpo-s41 \
+  --config CAPO=runs/capo-s41/resolved.yaml --stage "$STAGE"
+
+# 审核草稿和 manifest.json 后，先预览上传清单
+"$PUB" tools/publish_modelscope.py upload --repo bbbdbbb/capo-alfworld-results \
+  --stage "$STAGE" --snapshot native-8x40-s41-final --dry-run
+
+# 三组第 200 步的 Seen、Unseen 均完整时，正式发布到此快照名
+"$PUB" tools/publish_modelscope.py upload --repo bbbdbbb/capo-alfworld-results \
+  --stage "$STAGE" --snapshot native-8x40-s41-final
+```
+
+每个快照写入 `snapshots/<名称>/`。发布文件包括成功率与训练指标 CSV、PNG 曲线、选定的生效参数，以及由实际训练日志筛出的数值记录。原始日志、完整 Hydra 配置、模型权重与训练状态保存在本地结果目录或算力节点。阶段结果使用独立的快照名，缺少 200 步评测时保留缺失状态。现有 `snapshots/a800-capo-interim-s41-step30/` 收录四卡 A800 的 CAPO 基线评测和前 30 步训练记录，后续八卡正式结果用新的快照名发布。
 
 ## 来源与文件范围
 
