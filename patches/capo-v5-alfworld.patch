@@ -1,0 +1,1524 @@
+diff --git a/arft/agent_flow/agent_flow.py b/arft/agent_flow/agent_flow.py
+index 4dc9944..ec6994f 100755
+--- a/arft/agent_flow/agent_flow.py
++++ b/arft/agent_flow/agent_flow.py
+@@ -321,9 +321,16 @@ class AgentFlowBase(ABC):
+             response_mask_output["input_ids"] = response_mask_output["input_ids"].unsqueeze(0)
+ 
+         response_logprobs = None
+-        if step.response_logprobs is not None:
+-            pad_size = self.config.actor_rollout_ref.rollout.response_length - len(step.response_logprobs)
+-            response_logprobs = torch.tensor(step.response_logprobs + [0.0] * pad_size).unsqueeze(0)
++        step_logprobs = step.response_logprobs
++        actor_config = self.config.actor_rollout_ref.get("actor") or {}
++        if actor_config.get("policy_loss", {}).get("loss_mode") == "capo":
++            if not step.response_ids and step_logprobs is None:
++                step_logprobs = []
++            if step_logprobs is None or len(step_logprobs) != len(step.response_ids):
++                raise RuntimeError("CAPO requires one recorded rollout log-probability per response token.")
++        if step_logprobs is not None:
++            pad_size = self.config.actor_rollout_ref.rollout.response_length - len(step_logprobs)
++            response_logprobs = torch.tensor(step_logprobs + [0.0] * pad_size).unsqueeze(0)
+ 
+         response_mask = response_mask_output["input_ids"] * response_output["attention_mask"]
+         attention_mask = torch.cat([prompt_output["attention_mask"], response_output["attention_mask"]], dim=1)
+diff --git a/arft/capo.py b/arft/capo.py
+new file mode 100644
+index 0000000..3c18246
+--- /dev/null
++++ b/arft/capo.py
+@@ -0,0 +1,96 @@
++"""Action-aligned PPO objective from CAPO v5, equations (4)–(6)."""
++
++from __future__ import annotations
++
++import math
++from dataclasses import dataclass
++
++import torch
++
++
++@dataclass(frozen=True)
++class CapoActionLoss:
++    losses: torch.Tensor
++    lengths: torch.Tensor
++    log_ratio_sums: torch.Tensor
++    advantages: torch.Tensor
++    batch_mean: torch.Tensor
++    log_ratios: torch.Tensor
++    out_of_range: torch.Tensor
++    active: torch.Tensor
++
++
++def _masked_log_ratios(
++    old_log_prob: torch.Tensor, log_prob: torch.Tensor, response_mask: torch.Tensor
++) -> torch.Tensor:
++    dtype = torch.float64 if torch.float64 in (old_log_prob.dtype, log_prob.dtype) else torch.float32
++    return (log_prob.to(dtype) - old_log_prob.detach().to(dtype)).masked_fill(~response_mask, 0)
++
++
++@torch.no_grad()
++def action_ratio_statistics(
++    old_log_prob: torch.Tensor, log_prob: torch.Tensor, response_mask: torch.Tensor
++) -> torch.Tensor:
++    """Return additive log-ratio sum, valid token count and valid action count."""
++    mask = response_mask.bool()
++    values = _masked_log_ratios(old_log_prob, log_prob, mask)
++    return torch.stack((values.sum(), mask.sum().to(values.dtype), mask.any(dim=-1).sum().to(values.dtype)))
++
++
++def capo_action_loss(
++    old_log_prob: torch.Tensor,
++    log_prob: torch.Tensor,
++    advantages: torch.Tensor,
++    response_mask: torch.Tensor,
++    *,
++    clip_ratio_low: float = 0.001,
++    clip_ratio_high: float = 0.001,
++    batch_mean: torch.Tensor | None = None,
++) -> CapoActionLoss:
++    """Compute the negative clipped surrogate for each action (one action per row).
++
++    The ARFT step GAE broadcasts a single advantage to all valid action tokens.
++    With no external baseline statistic, the passed rows are the entire
++    optimization batch. Distributed training supplies the full minibatch mean.
++    """
++    if not 0 <= clip_ratio_low < 1 or not 0 <= clip_ratio_high < math.inf:
++        raise ValueError("CAPO requires 0 <= clip_ratio_low < 1 and finite clip_ratio_high >= 0.")
++
++    mask = response_mask.bool()
++    token_log_ratios = _masked_log_ratios(old_log_prob, log_prob, mask)
++    lengths = mask.sum(dim=-1)
++    valid_actions = lengths > 0
++    safe_lengths = lengths.clamp_min(1).to(token_log_ratios.dtype)
++    log_ratio_sums = token_log_ratios.sum(dim=-1)
++    if batch_mean is None:
++        batch_mean = log_ratio_sums.detach().sum() / lengths.sum().clamp_min(1)
++    batch_mean = batch_mean.detach().to(device=log_prob.device, dtype=token_log_ratios.dtype)
++    centered_sums = log_ratio_sums - lengths * batch_mean
++    calibrated = batch_mean + centered_sums / safe_lengths.sqrt()
++    # At length one the terms cancel algebraically. Avoid rounding from their
++    # explicit subtraction and addition so this reduces to the exact token ratio.
++    log_ratios = torch.where(lengths == 1, log_ratio_sums, calibrated).masked_fill(~valid_actions, 0)
++
++    action_advantages = advantages.detach().to(token_log_ratios.dtype).masked_fill(~mask, 0).sum(dim=-1)
++    action_advantages = action_advantages / safe_lengths
++    log_low = math.log1p(-clip_ratio_low)
++    log_high = math.log1p(clip_ratio_high)
++    below, above = log_ratios < log_low, log_ratios > log_high
++    out_of_range = valid_actions & (below | above)
++    active = (above & (action_advantages > 0)) | (below & (action_advantages < 0))
++    # Select the smaller surrogate before exponentiating. This avoids overflow
++    # in the discarded branch for a very large ratio with positive advantage.
++    effective_log_ratios = torch.where(active, log_ratios.clamp(log_low, log_high), log_ratios)
++    effective_log_ratios = effective_log_ratios.masked_fill(action_advantages == 0, 0)
++    losses = -action_advantages * effective_log_ratios.exp()
++
++    return CapoActionLoss(
++        losses=losses,
++        lengths=lengths,
++        log_ratio_sums=log_ratio_sums,
++        advantages=action_advantages,
++        batch_mean=batch_mean,
++        log_ratios=log_ratios,
++        out_of_range=out_of_range,
++        active=active,
++    )
+diff --git a/arft/core_algos.py b/arft/core_algos.py
+index 16a37f3..2dcbce6 100755
+--- a/arft/core_algos.py
++++ b/arft/core_algos.py
+@@ -142,7 +142,13 @@ def compute_gae_advantage_return(
+         step_next_values = next_values_map[traj_inv, step_ids]
+ 
+         # Whiten at step-level (not token-level) to avoid counting duplicated values.
+-        whitened_advantages = (raw_advantages - raw_advantages.mean()) / (raw_advantages.std() + 1e-8)
++        valid_action = response_mask.bool().any(dim=-1)
++        valid_advantages = raw_advantages[valid_action]
++        whitened_advantages = torch.zeros_like(raw_advantages)
++        if valid_advantages.numel() > 1:
++            whitened_advantages[valid_action] = (
++                (valid_advantages - valid_advantages.mean()) / (valid_advantages.std() + 1e-8)
++            )
+ 
+         # Broadcast to token level
+         advantages = whitened_advantages.unsqueeze(1) * response_mask
+diff --git a/arft/main_agent_ppo.py b/arft/main_agent_ppo.py
+index c6e630b..a5f2339 100755
+--- a/arft/main_agent_ppo.py
++++ b/arft/main_agent_ppo.py
+@@ -92,6 +92,13 @@ def run_ppo_agent(config) -> None:
+         ray_init_kwargs = config.ray_kwargs.get("ray_init", {})
+         runtime_env_kwargs = ray_init_kwargs.get("runtime_env", {})
+         runtime_env = OmegaConf.merge(default_runtime_env, runtime_env_kwargs)
++        if "CAPO_REPRO_SEED" in os.environ:
++            repro_env = {
++                key: os.environ[key]
++                for key in ("CAPO_REPRO_SEED", "PYTHONHASHSEED")
++                if key in os.environ
++            }
++            runtime_env = OmegaConf.merge(runtime_env, {"env_vars": repro_env})
+         ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
+         print(f"ray init kwargs: {ray_init_kwargs}")
+         ray.init(**OmegaConf.to_container(ray_init_kwargs))
+@@ -151,6 +158,35 @@ class TaskRunner:
+ 
+         use_legacy_worker_impl = config.trainer.get("use_legacy_worker_impl", "auto")
+ 
++        actor = config.actor_rollout_ref.actor
++        if actor.policy_loss.loss_mode == "capo":
++            rollout = config.actor_rollout_ref.rollout
++            if (
++                use_legacy_worker_impl == "disable"
++                or actor.strategy not in {"fsdp", "fsdp2"}
++                or actor.get("ulysses_sequence_parallel_size", 1) != 1
++                or config.critic.strategy not in {"fsdp", "fsdp2"}
++                or config.critic.get("ulysses_sequence_parallel_size", 1) != 1
++            ):
++                raise ValueError("CAPO requires the legacy FSDP actor and critic without sequence parallelism.")
++            if config.algorithm.adv_estimator != "gae" or config.critic.enable is False:
++                raise ValueError("CAPO requires a learned critic and algorithm.adv_estimator=gae.")
++            if actor.loss_agg_mode != "seq-mean-token-mean":
++                raise ValueError("CAPO requires actor loss_agg_mode=seq-mean-token-mean.")
++            if (
++                rollout.name != "vllm"
++                or not rollout.calculate_log_probs
++                or rollout.logprobs_mode != "processed_logprobs"
++                or rollout.top_p != 1.0
++                or rollout.top_k != -1
++                or rollout.temperature <= 0
++            ):
++                raise ValueError("CAPO requires vLLM rollout logprobs with positive temperature and no top-k/p truncation.")
++            correction = config.algorithm.get("rollout_correction") or {}
++            correction_fields = ("bypass_mode", "rollout_is", "rollout_rs", "rollout_token_veto_threshold")
++            if any(correction.get(key) for key in correction_fields):
++                raise ValueError("CAPO uses recorded rollout logprobs directly without any additional rollout correction.")
++
+         # use new model engine implementation
+         if use_legacy_worker_impl == "disable":
+             from verl.workers.engine_workers import ActorRolloutRefWorker
+@@ -193,7 +229,7 @@ class TaskRunner:
+         use_legacy_worker_impl = config.trainer.get("use_legacy_worker_impl", "auto")
+         if config.critic.strategy in {"fsdp", "fsdp2"}:
+             if use_legacy_worker_impl in ["auto", "enable"]:
+-                from verl.workers.fsdp_workers import CriticWorker
++                from arft.workers.fsdp_workers import CriticWorker
+             elif use_legacy_worker_impl == "disable":
+                 # we don't need to specialize critic worker. Just use TrainingWorker
+                 from verl.workers.engine_workers import TrainingWorker
+@@ -292,8 +328,10 @@ class TaskRunner:
+ 
+         from omegaconf import OmegaConf
+ 
++        from arft.reproducibility import seed_repro_process
+         from verl.utils.fs import copy_to_local
+ 
++        seed_repro_process()
+         print(f"TaskRunner hostname: {socket.gethostname()}, PID: {os.getpid()}")
+         pprint(OmegaConf.to_container(config, resolve=True))
+         OmegaConf.resolve(config)
+diff --git a/arft/policy_losses.py b/arft/policy_losses.py
+index 5bbf275..a0d9d30 100644
+--- a/arft/policy_losses.py
++++ b/arft/policy_losses.py
+@@ -6,6 +6,7 @@ import functools
+ import numpy as np
+ import torch
+ 
++from arft.capo import capo_action_loss
+ from arft.ratio_diagnostics import get_ratio_diagnostics_writer
+ from verl.trainer.ppo import core_algos
+ from verl.trainer.ppo.core_algos import compute_policy_loss_gspo, register_policy_loss
+@@ -91,6 +92,61 @@ def _record_ratio_diagnostics(
+     return metrics
+ 
+ 
++@register_policy_loss("capo")
++def compute_policy_loss_capo(
++    old_log_prob: torch.Tensor,
++    log_prob: torch.Tensor,
++    advantages: torch.Tensor,
++    response_mask: torch.Tensor,
++    loss_agg_mode: str = "seq-mean-token-mean",
++    config=None,
++    rollout_is_weights: torch.Tensor | None = None,
++    *,
++    capo_batch_mean: torch.Tensor | None = None,
++    capo_minibatch_index: int = 0,
++) -> tuple[torch.Tensor, dict[str, float]]:
++    """One clipped objective term per valid action, with a detached batch mean."""
++    if rollout_is_weights is not None:
++        raise ValueError("CAPO uses the fixed old-policy ratio; extra rollout IS weights are unsupported.")
++    if loss_agg_mode != "seq-mean-token-mean":
++        raise ValueError("CAPO requires seq-mean-token-mean action aggregation.")
++
++    result = capo_action_loss(
++        old_log_prob,
++        log_prob,
++        advantages,
++        response_mask,
++        clip_ratio_low=0.001 if config is None else config.clip_ratio_low,
++        clip_ratio_high=0.001 if config is None else config.clip_ratio_high,
++        batch_mean=capo_batch_mean,
++    )
++    valid = result.lengths > 0
++    count = valid.sum().clamp_min(1)
++    loss = result.losses.sum() / count
++    with torch.no_grad():
++        clip_fraction = result.active.sum() / count
++        metrics = {
++            "actor/pg_clipfrac": clip_fraction.item(),
++            "actor/capo/action_clip_fraction": clip_fraction.item(),
++            "actor/capo/action_out_of_range_fraction": (result.out_of_range.sum() / count).item(),
++            "actor/capo/action_log_ratio_mean": (result.log_ratios.sum() / count).item(),
++        }
++        writer = get_ratio_diagnostics_writer()
++        if writer is not None:
++            writer.record(
++                lengths=result.lengths[valid],
++                log_ratio_sums=result.log_ratio_sums[valid],
++                advantages=result.advantages[valid],
++                global_step=-1 if _global_step is None else _global_step,
++                capo_batch_mean=result.batch_mean.expand_as(result.lengths)[valid],
++                capo_action_log_ratio=result.log_ratios[valid],
++                capo_out_of_range=result.out_of_range[valid],
++                capo_clip_active=result.active[valid],
++                capo_minibatch_index=capo_minibatch_index,
++            )
++    return loss, metrics
++
++
+ @register_policy_loss("gspo_ratio_diag")
+ def compute_policy_loss_gspo_ratio_diag(
+     old_log_prob: torch.Tensor,
+@@ -122,9 +178,9 @@ def compute_policy_loss_gspo_ratio_diag(
+ 
+ 
+ def _wrap_registered_policy_losses() -> None:
+-    """Attach ratio diagnostics to every registered policy loss without changing it."""
++    """Attach token-ratio diagnostics to losses without native diagnostics."""
+     for name, loss_fn in list(core_algos.POLICY_LOSS_REGISTRY.items()):
+-        if getattr(loss_fn, "_arft_ratio_diagnostics", False):
++        if name == "capo" or getattr(loss_fn, "_arft_ratio_diagnostics", False):
+             continue
+ 
+         @functools.wraps(loss_fn)
+diff --git a/arft/ratio_diagnostics.py b/arft/ratio_diagnostics.py
+index 56f211d..a7f916b 100644
+--- a/arft/ratio_diagnostics.py
++++ b/arft/ratio_diagnostics.py
+@@ -40,9 +40,17 @@ class RatioDiagnosticsWriter:
+         ratio_mins: torch.Tensor | None = None,
+         ratio_maxs: torch.Tensor | None = None,
+         clip_fractions: torch.Tensor | None = None,
++        *,
++        capo_batch_mean: torch.Tensor | None = None,
++        capo_action_log_ratio: torch.Tensor | None = None,
++        capo_out_of_range: torch.Tensor | None = None,
++        capo_clip_active: torch.Tensor | None = None,
++        capo_minibatch_index: int | None = None,
+     ) -> None:
+         """Record one policy-loss forward, with all tensors already masked/reduced."""
+         n = lengths.numel()
++        if n == 0:
++            return
+         if isinstance(global_step, torch.Tensor):
+             global_steps = global_step.detach().to("cpu", dtype=torch.int64).numpy().reshape(-1)
+         else:
+@@ -64,9 +72,19 @@ class RatioDiagnosticsWriter:
+             "ratio_min": ratio_mins,
+             "ratio_max": ratio_maxs,
+             "ratio_clipfrac_0p2": clip_fractions,
++            "capo_batch_mean": capo_batch_mean,
++            "capo_action_log_ratio": capo_action_log_ratio,
+         }.items():
+             if tensor is not None:
+                 record[name] = tensor.detach().to("cpu", dtype=torch.float32).numpy()
++        if capo_out_of_range is not None:
++            record["capo_out_of_range"] = capo_out_of_range.detach().cpu().numpy()
++        if capo_clip_active is not None:
++            record["capo_clip_active"] = capo_clip_active.detach().cpu().numpy()
++        if capo_minibatch_index is not None:
++            record["capo_minibatch_index"] = np.full(n, capo_minibatch_index, dtype=np.int32)
++        if self._records and self._records[0].keys() != record.keys():
++            self.flush()
+         self._records.append(record)
+         self.call_index += 1
+         if len(self._records) >= self.flush_every:
+diff --git a/arft/ray_agent_trainer.py b/arft/ray_agent_trainer.py
+index e909ba4..57028b3 100755
+--- a/arft/ray_agent_trainer.py
++++ b/arft/ray_agent_trainer.py
+@@ -114,7 +114,9 @@ def need_critic_agent_ppo(config) -> bool:
+     return verl_need_critic(config)
+ 
+ 
+-def _critic_vf_loss_response_mask(response_mask: torch.Tensor, adv_key: str) -> torch.Tensor:
++def _critic_vf_loss_response_mask(
++    response_mask: torch.Tensor, adv_key: str, *, valid_actions_only: bool = False
++) -> torch.Tensor:
+     """
+     ``response_mask`` to pass into ``dp_critic.update_critic`` (VF loss uses this as ``loss_mask``).
+ 
+@@ -123,14 +125,12 @@ def _critic_vf_loss_response_mask(response_mask: torch.Tensor, adv_key: str) ->
+     - ``gae`` (and any other adv): only ``[:, 0]`` — step-level scalar V per agent step (aligns with
+       ``arft.core_algos.compute_gae_advantage_return`` using ``values[:, 0]``).
+ 
+-    Repo audit (``zeros_like(response_mask)`` + ``[:, 0] = 1`` for critic): **only this helper**
+-    implements that shrink for ARFT agent PPO. ``_compute_values`` / ``dp_critic.compute_values`` still
+-    use the batch's real ``response_mask``; no second site needs changing for ``token_gae``.
++    With ``valid_actions_only``, CAPO excludes sampler padding and empty responses.
+     """
+     if adv_key == "token_gae":
+         return response_mask.clone()
+     value_mask = torch.zeros_like(response_mask)
+-    value_mask[:, 0] = 1
++    value_mask[:, 0] = response_mask[:, 0] if valid_actions_only else 1
+     return value_mask
+ 
+ 
+@@ -881,6 +881,37 @@ class RayAgentTrainer(RayPPOTrainer):
+             rm_resource_pool=rm_resource_pool,
+         )
+ 
++    def _compare_capo_rollout_log_probs(self, batch: DataProto) -> dict[str, float | int]:
++        replay, _ = self._compute_old_log_prob(batch)
++        actor_log_prob = replay.batch["old_log_probs"]
++        rollout_log_prob = batch.batch["rollout_log_probs"]
++        response_mask = batch.batch["response_mask"].bool()
++        if actor_log_prob.shape != rollout_log_prob.shape or actor_log_prob.shape != response_mask.shape:
++            raise ValueError("CAPO logprob comparison requires the actor, rollout and response mask shapes to agree.")
++
++        if "is_pad" in batch.non_tensor_batch:
++            is_pad = torch.as_tensor(batch.non_tensor_batch["is_pad"], device=response_mask.device)
++            response_mask = response_mask & ~is_pad[:, None]
++        diff = actor_log_prob.float() - rollout_log_prob.float()
++        finite_mask = response_mask & diff.isfinite()
++        finite_diff = diff[finite_mask]
++        complete_actions = response_mask.any(dim=-1) & (finite_mask == response_mask).all(dim=-1)
++        action_diff = diff.masked_fill(~finite_mask, 0).sum(dim=-1)[complete_actions]
++        valid_tokens = response_mask.sum().item()
++        metrics = {
++            "actor/capo/rollout_logprob_valid_tokens": valid_tokens,
++            "actor/capo/rollout_logprob_nonfinite_tokens": valid_tokens - finite_diff.numel(),
++            "actor/capo/rollout_logprob_finite_actions": action_diff.numel(),
++        }
++        if finite_diff.numel():
++            abs_diff = finite_diff.abs()
++            metrics["actor/capo/rollout_logprob_diff_mean"] = finite_diff.mean().item()
++            metrics["actor/capo/rollout_logprob_diff_abs_mean"] = abs_diff.mean().item()
++            metrics["actor/capo/rollout_logprob_diff_abs_max"] = abs_diff.max().item()
++        if action_diff.numel():
++            metrics["actor/capo/rollout_logprob_action_sum_diff_abs_max"] = action_diff.abs().max().item()
++        return metrics
++
+     def fit(self):
+         """
+         The training loop of PPO.
+@@ -892,6 +923,8 @@ class RayAgentTrainer(RayPPOTrainer):
+ 
+         from verl.utils.tracking import Tracking
+ 
++        is_capo = self.config.actor_rollout_ref.actor.policy_loss.loss_mode == "capo"
++
+         logger = Tracking(
+             project_name=self.config.trainer.project_name,
+             experiment_name=self.config.trainer.experiment_name,
+@@ -1030,7 +1063,16 @@ class RayAgentTrainer(RayPPOTrainer):
+                     #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
+                     rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
+                     bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
+-                    if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
++                    if is_capo:
++                        if "rollout_log_probs" not in batch.batch:
++                            raise RuntimeError("CAPO requires aligned token logprobs for each action from vLLM.")
++                        if self.global_steps == 1 and self.config.algorithm.get("capo_compare_rollout_log_probs", False):
++                            with marked_timer("capo_compare_rollout_log_probs", timing_raw, color="blue"):
++                                comparison_metrics = self._compare_capo_rollout_log_probs(batch)
++                            metrics.update(comparison_metrics)
++                            print(f"CAPO rollout logprob comparison at step {self.global_steps}: {comparison_metrics}")
++                        batch.batch["old_log_probs"] = batch.batch["rollout_log_probs"]
++                    elif bypass_recomputing_logprobs:  # Use `rollout_log_probs`
+                         from verl.trainer.ppo.rollout_corr_helper import apply_bypass_mode
+ 
+                         apply_bypass_mode(
+@@ -1115,7 +1157,8 @@ class RayAgentTrainer(RayPPOTrainer):
+                         # In bypass mode, this is skipped - actor computes metrics from evolving π_θ vs π_rollout
+                         # TODO: is_metrics 修正，如何过滤掉 pad 的 step？
+                         if (
+-                            rollout_corr_config is not None
++                            not is_capo
++                            and rollout_corr_config is not None
+                             and "rollout_log_probs" in batch.batch
+                             and not bypass_recomputing_logprobs  # Only in decoupled mode
+                         ):
+@@ -1151,20 +1194,26 @@ class RayAgentTrainer(RayPPOTrainer):
+                             config=self.config.algorithm,
+                         )
+ 
++                    response_mask = batch.batch["response_mask"]
++                    action_mask = response_mask
++                    if is_capo and "is_pad" in batch.non_tensor_batch:
++                        is_pad = torch.as_tensor(batch.non_tensor_batch["is_pad"], device=response_mask.device)
++                        action_mask = response_mask.masked_fill(is_pad[:, None], 0)
++
+                     # update critic
+                     if self.use_critic:
+                         with marked_timer("update_critic", timing_raw, color="pink"):
+-                            response_mask = batch.batch["response_mask"]
+                             adv_key = _agent_adv_estimator_key(self.config.algorithm.adv_estimator)
+                             batch.batch["response_mask"] = _critic_vf_loss_response_mask(
+-                                response_mask, adv_key
++                                action_mask, adv_key, valid_actions_only=is_capo
+                             )
+-
+-                            # update critic
+-                            critic_output = self._update_critic(batch)
+-
+-                            # restore response_mask
+-                            batch.batch["response_mask"] = response_mask
++                            if is_capo:
++                                batch.meta_info["capo_action_value_loss"] = True
++                            try:
++                                critic_output = self._update_critic(batch)
++                            finally:
++                                batch.batch["response_mask"] = response_mask
++                                batch.meta_info.pop("capo_action_value_loss", None)
+                         critic_output_metrics = reduce_metrics(critic_output.meta_info["metrics"])
+                         metrics.update(critic_output_metrics)
+ 
+@@ -1172,7 +1221,11 @@ class RayAgentTrainer(RayPPOTrainer):
+                     if self.config.trainer.critic_warmup <= self.global_steps:
+                         # update actor
+                         with marked_timer("update_actor", timing_raw, color="red"):
+-                            actor_output = self._update_actor(batch)
++                            batch.batch["response_mask"] = action_mask
++                            try:
++                                actor_output = self._update_actor(batch)
++                            finally:
++                                batch.batch["response_mask"] = response_mask
+                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
+                         metrics.update(actor_output_metrics)
+ 
+@@ -1206,7 +1259,10 @@ class RayAgentTrainer(RayPPOTrainer):
+                 # 3. The current step number is a multiple of the save frequency.
+                 # 4. The ESI(Elastic Server Instance)/training plan is close to expiration.
+                 if self.config.trainer.save_freq > 0 and (
+-                    is_last_step or self.global_steps % self.config.trainer.save_freq == 0 or esi_close_to_expiration
++                    is_last_step
++                    or self.global_steps % self.config.trainer.save_freq == 0
++                    or self.global_steps == self.config.trainer.get("initial_checkpoint_step", 0)
++                    or esi_close_to_expiration
+                 ):
+                     if esi_close_to_expiration:
+                         print("Force saving checkpoint: ESI instance expiration approaching.")
+diff --git a/arft/reproducibility.py b/arft/reproducibility.py
+new file mode 100644
+index 0000000..43f9d5e
+--- /dev/null
++++ b/arft/reproducibility.py
+@@ -0,0 +1,20 @@
++"""Opt-in seed control for independent ARFT reproductions."""
++
++import os
++import random
++
++import numpy as np
++import torch
++
++
++def seed_repro_process() -> None:
++    """Initialize process RNGs without changing the behavior of existing launches."""
++    configured_seed = os.environ.get("CAPO_REPRO_SEED")
++    if configured_seed is None:
++        return
++    seed = int(configured_seed)
++    if not 0 <= seed < 2**32:
++        raise ValueError("CAPO_REPRO_SEED must be an integer in [0, 2**32)")
++    random.seed(seed)
++    np.random.seed(seed)
++    torch.manual_seed(seed)
+diff --git a/arft/workers/fsdp_workers.py b/arft/workers/fsdp_workers.py
+index 018984a..9f66b81 100644
+--- a/arft/workers/fsdp_workers.py
++++ b/arft/workers/fsdp_workers.py
+@@ -4,8 +4,10 @@ from __future__ import annotations
+ 
+ import numpy as np
+ 
+-from verl.single_controller.base.decorator import make_nd_compute_dataproto_dispatch_fn, register
++from arft.reproducibility import seed_repro_process
++from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
+ from verl.workers.fsdp_workers import AsyncActorRolloutRefWorker as _VerlAsyncActorRolloutRefWorker
++from verl.workers.fsdp_workers import CriticWorker as _VerlCriticWorker
+ 
+ 
+ def _uniform_global_step(global_steps) -> int | None:
+@@ -31,9 +33,22 @@ class AsyncActorRolloutRefWorker(_VerlAsyncActorRolloutRefWorker):
+ 
+         super().__init__(*args, **kwargs)
+ 
++    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
++    def init_model(self):
++        seed_repro_process()
++        return super().init_model()
++
+     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+     def update_actor(self, data):
+         import arft.policy_losses
+ 
+         arft.policy_losses.set_global_step(_uniform_global_step(data.non_tensor_batch.get("global_step")))
+         return super().update_actor(data)
++
++
++class CriticWorker(_VerlCriticWorker):
++    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
++    def init_model(self):
++        # The randomly initialized value head must be the same across FSDP ranks.
++        seed_repro_process()
++        return super().init_model()
+diff --git a/examples/alfworld/run_a800.sh b/examples/alfworld/run_a800.sh
+new file mode 100644
+index 0000000..2f2cfa4
+--- /dev/null
++++ b/examples/alfworld/run_a800.sh
+@@ -0,0 +1,91 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++cd "$script_dir/../.."
++root="${CAPO_ROOT:?Set CAPO_ROOT to the absolute server project directory}"
++env_dir="$root/envs/train"
++export PATH="$env_dir/bin:$PATH"
++[[ -x "$env_dir/bin/python" ]]
++if [[ -n "${CAPO_DRIVER_LIBRARY_DIR:-}" ]]; then
++  [[ -d "$CAPO_DRIVER_LIBRARY_DIR" ]]
++  export LD_LIBRARY_PATH="$CAPO_DRIVER_LIBRARY_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
++fi
++
++method="${1:?Use capo, ppo, or grpo}"
++profile="${2:?Use smoke, full-shape-smoke, or steps200}"
++shift 2
++case "$method" in
++  capo|ppo|grpo) ;;
++  *) printf 'Unknown method: %s\n' "$method" >&2; exit 2 ;;
++esac
++profile_args=()
++case "$profile" in
++  smoke)
++    if [[ "$method" == grpo ]]; then
++      profile_args+=(data.train_batch_size=8 actor_rollout_ref.rollout.n=2
++                     actor_rollout_ref.actor.ppo_mini_batch_size=16)
++    else
++      profile_args+=(data.train_batch_size=8 actor_rollout_ref.actor.ppo_mini_batch_size=8)
++    fi
++    profile_args+=(trainer.total_training_steps=3 trainer.save_freq=3 trainer.test_freq=1
++                   data.train_max_samples=16 data.val_max_samples=4
++                   data.max_response_length=1024)
++    ;;
++  full-shape-smoke)
++    profile_args+=(trainer.total_training_steps=5 trainer.save_freq=5 trainer.test_freq=5
++                   data.val_max_samples=8)
++    ;;
++  steps200) ;;
++  *) printf 'Unknown profile: %s\n' "$profile" >&2; exit 2 ;;
++esac
++
++export CAPO_REPRO_SEED="${CAPO_REPRO_SEED:-41}"
++export PYTHONHASHSEED="$CAPO_REPRO_SEED"
++export ALFWORLD_DATA_ROOT="$root/data/alfworld"
++export ALFWORLD_TRAIN_PATH="$ALFWORLD_DATA_ROOT/train.parquet"
++export ALFWORLD_VAL_SEEN_PATH="$ALFWORLD_DATA_ROOT/valid_seen.parquet"
++export ALFWORLD_VAL_UNSEEN_PATH="$ALFWORLD_DATA_ROOT/valid_unseen.parquet"
++export ALFWORLD_MODEL_PATH="${ALFWORLD_MODEL_PATH:-$root/models/Qwen3-4B-Instruct-2507}"
++export ALFWORLD_NUM_WORKERS="${ALFWORLD_NUM_WORKERS:-4}"
++export HF_HOME="$root/cache/huggingface"
++export HF_HUB_OFFLINE=1
++
++gpu_count="$(python -c 'import torch; print(torch.cuda.device_count())')"
++if (( gpu_count < 1 || gpu_count > 8 || 128 % gpu_count != 0 )); then
++  printf 'This profile needs 1, 2, 4, or 8 visible GPUs; found %s\n' "$gpu_count" >&2
++  exit 2
++fi
++
++if [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]]; then
++  CUDA_VISIBLE_DEVICES="$(seq -s, 0 "$((gpu_count - 1))")"
++  export CUDA_VISIBLE_DEVICES
++fi
++run_name="alfworld-$(basename "$ALFWORLD_MODEL_PATH")-$method-s$CAPO_REPRO_SEED-$profile"
++run="$root/runs/$run_name"
++mkdir -p "$run"
++export EXP_NAME="$run_name"
++export LOG_FILE="$run/train.log"
++export TENSORBOARD_DIR="$run/tensorboard"
++
++exec bash "$script_dir/run_$method.sh" \
++  "trainer.n_gpus_per_node=$gpu_count" trainer.nnodes=1 \
++  "data.seed=$CAPO_REPRO_SEED" \
++  "actor_rollout_ref.actor.data_loader_seed=$CAPO_REPRO_SEED" \
++  "critic.data_loader_seed=$CAPO_REPRO_SEED" \
++  "+actor_rollout_ref.rollout.engine_kwargs.vllm.seed=$CAPO_REPRO_SEED" \
++  'trainer.logger=[console,tensorboard]' actor_rollout_ref.rollout.trace.backend=null \
++  "trainer.default_local_dir=$run/checkpoints" \
++  "trainer.validation_data_dir=$run/validation" \
++  "trainer.rollout_data_dir=$run/rollout" \
++  trainer.resume_mode=disable trainer.total_training_steps=200 \
++  trainer.save_freq=25 trainer.test_freq=10 data.max_response_length=4096 \
++  actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
++  critic.ppo_micro_batch_size_per_gpu=1 \
++  actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=2 \
++  actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=2 \
++  actor_rollout_ref.rollout.gpu_memory_utilization=0.50 \
++  actor_rollout_ref.rollout.val_kwargs.temperature=0 \
++  actor_rollout_ref.rollout.val_kwargs.do_sample=False \
++  actor_rollout_ref.rollout.val_kwargs.n=1 \
++  "${profile_args[@]}" "$@"
+diff --git a/examples/alfworld/run_capo.sh b/examples/alfworld/run_capo.sh
+new file mode 100644
+index 0000000..50095e8
+--- /dev/null
++++ b/examples/alfworld/run_capo.sh
+@@ -0,0 +1,18 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++cd "$script_dir/../.."
++
++exec bash "$script_dir/run_ppo.sh" \
++  algorithm.adv_estimator=gae \
++  algorithm.gamma=0.99 \
++  algorithm.lam=1.0 \
++  actor_rollout_ref.actor.policy_loss.loss_mode=capo \
++  actor_rollout_ref.actor.clip_ratio_low=0.001 \
++  actor_rollout_ref.actor.clip_ratio_high=0.001 \
++  actor_rollout_ref.actor.ulysses_sequence_parallel_size=1 \
++  actor_rollout_ref.actor.use_dynamic_bsz=False \
++  actor_rollout_ref.rollout.calculate_log_probs=True \
++  trainer.use_legacy_worker_impl=enable \
++  "$@"
+diff --git a/examples/alfworld/setup_a800.sh b/examples/alfworld/setup_a800.sh
+new file mode 100644
+index 0000000..7bd7a03
+--- /dev/null
++++ b/examples/alfworld/setup_a800.sh
+@@ -0,0 +1,161 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++source_dir="$(cd "$script_dir/../.." && pwd)"
++root="${CAPO_ROOT:?Set CAPO_ROOT to the absolute server project directory}"
++stage="${CAPO_STAGE:-$root}"
++mode="${1:-all}"
++case "$mode" in
++  all|--install-only|--verify-only) ;;
++  *) printf 'Use --install-only or --verify-only.\n' >&2; exit 2 ;;
++esac
++env_dir="$root/envs/train"
++weights="$root/models/Qwen3-4B-Instruct-2507"
++dataset="$root/data/alfworld"
++
++mkdir -p "$root"/{configs,manifest,envs,runs,cache}
++if [[ -n "${CAPO_DRIVER_LIBRARY_DIR:-}" ]]; then
++  [[ -d "$CAPO_DRIVER_LIBRARY_DIR" ]]
++  export LD_LIBRARY_PATH="$CAPO_DRIVER_LIBRARY_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
++fi
++
++python="$env_dir/bin/python"
++cd "$source_dir"
++if [[ "$mode" != --verify-only ]]; then
++  if [[ ! -x "$python" ]]; then
++    if command -v python3.10 >/dev/null; then
++      python3.10 -m venv "$env_dir"
++    elif command -v uv >/dev/null; then
++      uv venv --python 3.10.20 --seed "$env_dir"
++    elif command -v conda >/dev/null; then
++      conda create -y -p "$env_dir" -c conda-forge python=3.10.20 pip
++    else
++      printf '%s\n' "Install Python 3.10 with venv support, uv, or Conda." >&2
++      exit 1
++    fi
++  fi
++  "$python" -c 'import sys; assert sys.version_info[:2] == (3, 10), sys.version'
++  export PATH="$env_dir/bin:$PATH"
++  constraints="$root/configs/train-constraints.txt"
++  cat > "$constraints" <<'EOF'
++torch==2.8.0
++torchvision==0.23.0+cu128
++torchaudio==2.8.0+cu128
++vllm==0.11.0
++transformers==4.57.6
++huggingface-hub==0.36.2
++numpy==1.26.4
++cupy-cuda12x==13.6.0
++opencv-python-headless==4.11.0.86
++pyarrow==24.0.0
++datasets==4.8.5
++pandas==2.3.3
++accelerate==1.13.0
++peft==0.19.1
++tokenizers==0.22.2
++tensorboard==2.20.0
++protobuf==6.33.6
++filelock==3.29.0
++fsspec==2026.2.0
++virtualenv==21.3.1
++spacy==3.8.14
++thinc==8.3.13
++blis==1.3.3
++EOF
++
++  export PIP_CACHE_DIR="$root/cache/pip"
++  torch_package='torch==2.8.0+cu128'
++  vllm_package='vllm==0.11.0'
++  wheelhouse="${CAPO_WHEELHOUSE:-}"
++  if [[ -n "$wheelhouse" ]]; then
++    (cd "$wheelhouse" && sha256sum -c SHA256SUMS)
++    torch_package="$wheelhouse/torch-2.8.0+cu128-cp310-cp310-manylinux_2_28_x86_64.whl"
++    if [[ ! -r "$torch_package" ]]; then
++      torch_package="$wheelhouse/torch-2.8.0-cp310-cp310-manylinux_2_28_x86_64.whl"
++    fi
++    vllm_wheels=("$wheelhouse"/vllm-0.11.0-*.whl)
++    [[ -r "$torch_package" && ${#vllm_wheels[@]} -eq 1 && -r "${vllm_wheels[0]}" ]]
++    vllm_package="${vllm_wheels[0]}"
++  fi
++  "$python" -m pip install "$torch_package" 'torchvision==0.23.0+cu128' \
++    'torchaudio==2.8.0+cu128' --index-url https://download.pytorch.org/whl/cu128
++  if ! command -v cmake >/dev/null; then
++    # TextWorld's PDDL planner can build from source on Linux.
++    "$python" -m pip install 'cmake==3.31.6'
++  fi
++  "$python" -m pip install -c "$constraints" \
++    -e ./verl "$vllm_package" 'transformers==4.57.6' 'ray[default,cgraph]==2.55.1' \
++    'torchdata==0.11.0' 'tensordict==0.10.0' 'huggingface-hub==0.36.2' \
++    'alfworld==0.4.2' 'textworld[pddl]==1.7.0' tensorboard
++  abi="$("$python" -c 'import torch; print(str(torch.compiled_with_cxx11_abi()).upper())')"
++  flash_name="flash_attn-2.8.3+cu12torch2.8cxx11abi$abi-cp310-cp310-linux_x86_64.whl"
++  if [[ -n "$wheelhouse" && -r "$wheelhouse/$flash_name" ]]; then
++    "$python" -m pip install --no-deps "$wheelhouse/$flash_name"
++  else
++    "$python" -m pip install --no-deps \
++      "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/${flash_name/+/%2B}"
++  fi
++  "$python" -m pip check
++  "$python" -m pip freeze > "$root/manifest/train-pip-freeze.txt"
++fi
++[[ "$mode" != --install-only ]] || exit 0
++
++[[ -r "$weights/model.safetensors.index.json" ]]
++[[ -r "$dataset/games.zip" ]]
++(cd "$root" && sha256sum -c "$stage/SHA256SUMS.qwen4b")
++(cd "$dataset" && sha256sum -c SHA256SUMS)
++unzip -qn "$dataset/games.zip" -d "$dataset"
++
++export ALFWORLD_DATA_ROOT="$dataset"
++export ALFWORLD_MODEL_PATH="$weights"
++export HF_HOME="$root/cache/huggingface"
++export HF_HUB_OFFLINE=1
++"$python" - <<'PY'
++import json
++import os
++from pathlib import Path
++
++import flash_attn
++import pyarrow.parquet as pq
++import torch
++import transformers
++import verl
++import vllm
++from safetensors import safe_open
++
++from recipe.alfworld.env.alfworld_wrapper import AlfworldTextworldEnv
++
++expected_verl = Path.cwd() / "verl" / "verl"
++assert Path(verl.__file__).resolve().parent == expected_verl.resolve(), verl.__file__
++assert torch.__version__.split("+", 1)[0] == "2.8.0", torch.__version__
++assert torch.version.cuda == "12.8" and torch.cuda.is_available()
++assert torch.cuda.is_bf16_supported()
++for idx in range(torch.cuda.device_count()):
++    print(idx, torch.cuda.get_device_name(idx), torch.cuda.get_device_capability(idx))
++if "CAPO_GPU_PRECHECK_DEVICE" in os.environ:
++    with torch.cuda.device(int(os.environ["CAPO_GPU_PRECHECK_DEVICE"])):
++        assert torch.ones(4, device="cuda", dtype=torch.bfloat16).sum().item() == 4
++print(torch.__version__, vllm.__version__, transformers.__version__, flash_attn.__version__)
++
++model = Path(os.environ["ALFWORLD_MODEL_PATH"])
++weight_map = json.loads((model / "model.safetensors.index.json").read_text())["weight_map"]
++for name in sorted(set(weight_map.values())):
++    expected_keys = {key for key, shard in weight_map.items() if shard == name}
++    with safe_open(model / name, framework="pt", device="cpu") as shard:
++        assert set(shard.keys()) == expected_keys, name
++tokenizer = transformers.AutoTokenizer.from_pretrained(model, local_files_only=True)
++assert tokenizer.encode("ALFWorld")
++
++root = Path(os.environ["ALFWORLD_DATA_ROOT"])
++for split, expected_count in {"train": 3553, "valid_seen": 140, "valid_unseen": 134}.items():
++    rows = pq.read_table(root / f"{split}.parquet", columns=["extra_info"]).to_pylist()
++    assert len(rows) == expected_count, (split, len(rows))
++    paths = [row["extra_info"]["game_relative_path"] for row in rows]
++    assert all((root / "games" / path).is_file() for path in paths), split
++env = AlfworldTextworldEnv(str(root), max_episode_steps=20)
++_, info = env.reset_with_info(paths[0])
++assert info["admissible_commands"]
++env.step(info["admissible_commands"][0])
++print("Verified local tokenizer and shards, CUDA visibility, ALFWorld splits and an environment transition")
++PY
+diff --git a/recipe/alfworld/alfworld_agent_flow.py b/recipe/alfworld/alfworld_agent_flow.py
+index 596671e..095c989 100644
+--- a/recipe/alfworld/alfworld_agent_flow.py
++++ b/recipe/alfworld/alfworld_agent_flow.py
+@@ -205,7 +205,9 @@ class AlfworldAgentFlow(AgentFlowBase):
+                 prompt_ids=prompt_ids,
+                 response_ids=response_ids,
+                 response_logprobs=output.log_probs[: self.response_length] if output.log_probs else None,
+-                reward_score=0.0,
++                # Score the terminal transition on the action that caused it. A
++                # second row would count the same generation as another action.
++                reward_score=None if done else 0.0,
+                 extra_fields={
+                     "anchor_obs": observation_before_action,
+                     "reward_extra_info": {
+@@ -217,19 +219,4 @@ class AlfworldAgentFlow(AgentFlowBase):
+             step = await self._postprocess(step, **kwargs)
+             self.steps.append(step)
+ 
+-            if done:
+-                final_step = AgentFlowStep(
+-                    prompt_ids=prompt_ids,
+-                    response_ids=response_ids,
+-                    response_logprobs=output.log_probs[: self.response_length] if output.log_probs else None,
+-                    reward_score=None,
+-                    extra_fields={
+-                        "anchor_obs": observation_before_action,
+-                        "reward_extra_info": build_reward_extra_info(),
+-                    },
+-                )
+-                final_step = await self._postprocess(final_step, **kwargs)
+-                self.steps.append(final_step)
+-                break
+-
+         return AgentFlowOutput(steps=self.steps, metrics=metrics)
+diff --git a/tests/test_alfworld_terminal_action.py b/tests/test_alfworld_terminal_action.py
+new file mode 100644
+index 0000000..3bfd39c
+--- /dev/null
++++ b/tests/test_alfworld_terminal_action.py
+@@ -0,0 +1,101 @@
++"""Regression for attaching terminal success to its generating action."""
++
++import unittest
++from functools import partial
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock
++
++import torch
++from omegaconf import OmegaConf
++
++from arft.agent_flow.agent_flow import AgentFlowBase
++from recipe.alfworld.alfworld_agent_flow import AlfworldAgentFlow
++from recipe.alfworld.reward_fn import compute_score
++
++
++class AlfworldTerminalActionTest(unittest.IsolatedAsyncioTestCase):
++    async def test_terminal_action_is_scored_once_without_duplicate_row(self):
++        executor = Mock()
++        executor.reset_with_info.return_value = ("room", {"admissible_commands": ["move"]})
++        executor.step.side_effect = [
++            {"observation": "hall", "reward": 0.0, "done": False, "info": {"admissible_commands": ["pick"]}},
++            {"observation": "finished", "reward": 1.0, "done": True, "info": {"success": True}},
++        ]
++        tool_parser = Mock()
++        tool_parser.extract_tool_calls = AsyncMock(side_effect=[
++            (None, [SimpleNamespace(name="env_step", arguments='{"command":"move"}')]),
++            (None, [SimpleNamespace(name="env_step", arguments='{"command":"pick"}')]),
++        ])
++        server_manager = Mock()
++        server_manager.generate = AsyncMock(side_effect=[
++            SimpleNamespace(token_ids=[11], log_probs=[-0.5]),
++            SimpleNamespace(token_ids=[22, 23], log_probs=[-0.1, -0.2]),
++        ])
++        scored_action_ids = []
++
++        async def score_pending_action(data):
++            responses = data.batch["responses"][0]
++            mask = data.batch["attention_mask"][0, -len(responses):].bool()
++            scored_action_ids.append(responses[mask].tolist())
++            info = data.non_tensor_batch["tool_extra_fields"][0]
++            result = compute_score("alfworld", "", {"success": None}, info)
++            return {"reward_score": result["score"], "reward_extra_info": result}
++
++        tokenizer = SimpleNamespace(padding_side="right")
++
++        def pad_token_ids(fields, *, max_length, return_attention_mask, **kwargs):
++            tokens = torch.tensor(fields["input_ids"], dtype=torch.long)
++            pads = torch.zeros(max_length - len(tokens), dtype=tokens.dtype)
++            parts = [pads, tokens] if tokenizer.padding_side == "left" else [tokens, pads]
++            padded_ids = torch.cat(parts)
++            result = {"input_ids": padded_ids}
++            if return_attention_mask:
++                result["attention_mask"] = padded_ids.ne(0).long()
++            return result
++
++        tokenizer.pad = pad_token_ids
++
++        flow = SimpleNamespace(
++            max_steps=3,
++            response_length=8,
++            executor=executor,
++            tool_schemas=[],
++            tool_parser=tool_parser,
++            server_manager=server_manager,
++            tokenizer=tokenizer,
++            processor=None,
++            apply_chat_template=AsyncMock(side_effect=[[1, 2], [3, 4]]),
++            reward_loop_worker=SimpleNamespace(compute_score=SimpleNamespace(remote=score_pending_action)),
++            config=OmegaConf.create({"actor_rollout_ref": {
++                "actor": {"policy_loss": {"loss_mode": "capo"}},
++                "rollout": {"prompt_length": 8, "response_length": 8},
++            }}),
++        )
++        flow._postprocess = partial(AgentFlowBase._postprocess, flow)
++        flow._compute_score = partial(AgentFlowBase._compute_score, flow)
++        flow._compute_position_ids = partial(AgentFlowBase._compute_position_ids, flow)
++        flow._compute_multi_modal_inputs = partial(AgentFlowBase._compute_multi_modal_inputs, flow)
++
++        output = await AlfworldAgentFlow.run(
++            flow, {},
++            raw_prompt=[{"role": "user", "content": "test"}],
++            extra_info={"task_id": "test", "game_relative_path": "test/game.tw-pddl"},
++        )
++
++        self.assertEqual(executor.step.call_count, 2)
++        self.assertEqual(server_manager.generate.await_count, 2)
++        self.assertEqual(len(output.steps), 2)
++        self.assertEqual(scored_action_ids, [[22, 23]])
++        self.assertEqual([s.reward_score for s in output.steps], [0.0, 1.0])
++        terminal_step = output.steps[-1]
++        torch.testing.assert_close(
++            terminal_step.response_logprobs[terminal_step.response_mask.bool()], torch.tensor([-0.1, -0.2])
++        )
++        terminal_info = terminal_step.extra_fields["reward_extra_info"]
++        self.assertTrue(terminal_info["is_action_valid"])
++        self.assertTrue(terminal_info["success"])
++        self.assertEqual(terminal_info["num_steps"], 2)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_capo.py b/tests/test_capo.py
+new file mode 100644
+index 0000000..f49ffaf
+--- /dev/null
++++ b/tests/test_capo.py
+@@ -0,0 +1,87 @@
++"""CPU checks for the CAPO v5 action ratio and clipped objective."""
++
++import math
++import unittest
++
++import torch
++
++from arft.capo import action_ratio_statistics, capo_action_loss
++
++
++class CapoActionLossTest(unittest.TestCase):
++    def test_center_uses_only_valid_tokens_and_restores_the_mean(self):
++        current = torch.tensor([[0.2, -0.1, 99.0], [0.04, 0.06, -0.02], [float("nan")] * 3, [-0.07, 99.0, 99.0]])
++        old = torch.zeros_like(current)
++        mask = torch.tensor([[1, 1, 0], [1, 1, 1], [0, 0, 0], [1, 0, 0]])
++        advantage = torch.tensor([[1.0, 1.0, 99.0], [2.0, 2.0, 2.0], [float("nan")] * 3, [-1.0, 99.0, 99.0]])
++
++        mean = 0.11 / 6
++        expected_log_ratios = torch.tensor([
++            mean + (0.1 - 2 * mean) / math.sqrt(2),
++            mean + (0.08 - 3 * mean) / math.sqrt(3),
++            -0.07,
++        ])
++        stats = action_ratio_statistics(old, current, mask)
++        torch.testing.assert_close(stats, torch.tensor([0.11, 6.0, 3.0], dtype=stats.dtype))
++        result = capo_action_loss(
++            old, current, advantage, mask, clip_ratio_low=0.5, clip_ratio_high=0.5
++        )
++        self.assertAlmostEqual(result.batch_mean.item(), mean)
++        torch.testing.assert_close(result.log_ratios[[0, 1, 3]], expected_log_ratios)
++        expected_losses = -expected_log_ratios.exp() * torch.tensor([1.0, 2.0, -1.0])
++        torch.testing.assert_close(result.losses[[0, 1, 3]], expected_losses)
++        self.assertEqual(result.losses[2].item(), 0.0)
++
++    def test_equal_policies_have_unit_ratio_and_length_calibrated_gradients(self):
++        current = torch.tensor([[0.2, 0.1, -0.9, 0.4], [0.1, -0.2, -1.4, 0.7]], requires_grad=True)
++        old = current.detach().clone().requires_grad_()
++        mask = torch.tensor([[1, 1, 1, 1], [1, 0, 0, 0]])
++        advantages = torch.tensor([[2.0] * 4, [-3.0] * 4], requires_grad=True)
++        result = capo_action_loss(old, current, advantages, mask)
++
++        torch.testing.assert_close(result.log_ratios, torch.zeros(2))
++        torch.testing.assert_close(result.losses, torch.tensor([-2.0, 3.0]))
++        self.assertFalse(result.batch_mean.requires_grad)
++        result.losses.sum().backward()
++        torch.testing.assert_close(current.grad, torch.tensor([[-1.0] * 4, [3.0, 0.0, 0.0, 0.0]]))
++        self.assertIsNone(old.grad)
++        self.assertIsNone(advantages.grad)
++
++    def test_clipping_uses_the_advantage_sign(self):
++        ratios = torch.tensor([[1.20], [0.80], [1.20], [0.80], [1.01]])
++        current = ratios.log().requires_grad_()
++        advantages = torch.tensor([[1.0], [-2.0], [-3.0], [4.0], [1.0]])
++        result = capo_action_loss(
++            torch.zeros_like(current), current, advantages, torch.ones_like(current),
++            clip_ratio_low=0.05, clip_ratio_high=0.10,
++        )
++
++        self.assertEqual(result.out_of_range.tolist(), [True, True, True, True, False])
++        self.assertEqual(result.active.tolist(), [True, True, False, False, False])
++        torch.testing.assert_close(result.losses, torch.tensor([-1.10, 1.90, 3.60, -3.20, -1.01]))
++        result.losses.sum().backward()
++        torch.testing.assert_close(current.grad, torch.tensor([[0.0], [0.0], [3.60], [-3.20], [-1.01]]))
++
++    def test_global_token_center_reconstructs_full_batch_across_unequal_shards(self):
++        current = torch.tensor([[0.03, 0.02, -0.09], [-0.12, 0.99, 0.99], [0.99] * 3], requires_grad=True)
++        old = torch.zeros_like(current)
++        mask = torch.tensor([[1, 1, 1], [1, 0, 0], [0, 0, 0]])
++        advantages = torch.tensor([[1.3] * 3, [-0.7] * 3, [0.0] * 3])
++        shards = (slice(0, 1), slice(1, 3))
++
++        stats = sum(action_ratio_statistics(old[s], current[s], mask[s]) for s in shards)
++        center = stats[0] / stats[1]
++        self.assertFalse(center.requires_grad)
++        full_loss = capo_action_loss(old, current, advantages, mask).losses.sum() / 2
++        split_loss = sum(
++            capo_action_loss(old[s], current[s], advantages[s], mask[s], batch_mean=center).losses.sum()
++            for s in shards
++        ) / stats[2]
++        torch.testing.assert_close(full_loss, split_loss)
++        torch.testing.assert_close(
++            torch.autograd.grad(full_loss, current)[0], torch.autograd.grad(split_loss, current)[0]
++        )
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_capo_actor.py b/tests/test_capo_actor.py
+new file mode 100644
+index 0000000..e00b4d6
+--- /dev/null
++++ b/tests/test_capo_actor.py
+@@ -0,0 +1,68 @@
++"""Regression through the real legacy actor update with a toy CPU model."""
++
++import math
++import unittest
++from unittest.mock import patch
++
++import torch
++from omegaconf import OmegaConf
++
++import arft.policy_losses  # noqa: F401 — registers CAPO in the worker registry
++from verl import DataProto
++from verl.workers.actor import dp_actor
++
++
++class CapoActorUpdateTest(unittest.TestCase):
++    def test_single_minibatch_keeps_rollout_log_probs_and_shares_the_center(self):
++        actor = dp_actor.DataParallelPPOActor.__new__(dp_actor.DataParallelPPOActor)
++        actor.config = OmegaConf.create({
++            "policy_loss": {"loss_mode": "capo"},
++            "ppo_mini_batch_size": 3,
++            "ppo_micro_batch_size_per_gpu": 1,
++            "ppo_epochs": 1,
++            "use_dynamic_bsz": False,
++            "calculate_entropy": False,
++            "entropy_coeff": 0,
++            "loss_agg_mode": "seq-mean-token-mean",
++            "use_kl_loss": False,
++            "clip_ratio_low": 0.03,
++            "clip_ratio_high": 0.055,
++            "grad_clip": 100.0,
++        })
++        actor.actor_module = torch.nn.Linear(1, 1, bias=False)
++        torch.nn.init.zeros_(actor.actor_module.weight)
++        actor.actor_optimizer = torch.optim.SGD(actor.actor_module.parameters(), lr=0.1)
++        actor.device_name = "cpu"
++        actor.use_ulysses_sp = False
++        actor.scaler = None
++
++        def forward(model_inputs, temperature, calculate_entropy):
++            features = model_inputs["responses"].float().unsqueeze(-1)
++            return None, actor.actor_module(features).squeeze(-1) - 1.0
++
++        actor._forward_micro_batch = forward
++        tokens = torch.ones((3, 2), dtype=torch.long)
++        mask = torch.tensor([[1, 1], [1, 0], [0, 0]])
++        rollout_log_probs = torch.tensor([[-1.08, -1.02], [-0.98, -1.0], [-19.0, -19.0]])
++        batch = DataProto.from_dict({
++            "responses": tokens,
++            "response_mask": mask,
++            "input_ids": tokens,
++            "attention_mask": tokens,
++            "position_ids": tokens,
++            "old_log_probs": rollout_log_probs,
++            "advantages": torch.tensor([[1.0, 1.0], [-2.0, 0.0], [99.0, 99.0]]),
++        }, meta_info={"temperature": 1.0})
++
++        with patch.object(dp_actor, "get_device_id", return_value=torch.device("cpu")):
++            metrics = actor.update_policy(batch)
++
++        # Action one's log ratio is about 0.0597 with the complete minibatch
++        # center and only 0.05 when centered in isolation. Only the former clips.
++        self.assertAlmostEqual(metrics["actor/capo/action_clip_fraction"], 0.5)
++        self.assertEqual(metrics["actor/capo/valid_actions"], 2)
++        self.assertAlmostEqual(actor.actor_module.weight.item(), -0.1 * math.exp(-0.02), places=6)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_capo_gae.py b/tests/test_capo_gae.py
+new file mode 100644
+index 0000000..16d1739
+--- /dev/null
++++ b/tests/test_capo_gae.py
+@@ -0,0 +1,48 @@
++"""Verify action-boundary value targets with shuffled transitions."""
++
++import unittest
++
++import numpy as np
++import torch
++
++from arft.core_algos import compute_gae_advantage_return
++
++
++class CapoActionGAETest(unittest.TestCase):
++    def test_gae_uses_pre_action_value_and_zero_bootstrap_at_terminal(self):
++        values = torch.tensor([[0.6, 20.0], [1.5, 30.0], [0.2, 40.0]])
++        scores = torch.tensor([[0.0, 2.0], [5.0, 999.0], [1.0, 0.0]])
++        mask = torch.tensor([[1, 1], [1, 0], [1, 1]])
++        advantages, returns, diagnostics = compute_gae_advantage_return(
++            scores,
++            values,
++            mask,
++            trajectory_uids=np.array(["alpha", "beta", "alpha"]),
++            step_indices=np.array([1, 0, 0]),
++            gamma=0.5,
++            lam=0.8,
++            return_step_diagnostics=True,
++        )
++
++        torch.testing.assert_close(torch.tensor(diagnostics["step_next_value"]), torch.tensor([0.0, 0.0, 0.6]))
++        torch.testing.assert_close(torch.tensor(diagnostics["step_advantage_raw"]), torch.tensor([1.4, 3.5, 1.66]))
++        torch.testing.assert_close(returns, torch.tensor([[2.0, 2.0], [5.0, 0.0], [1.86, 1.86]]))
++        torch.testing.assert_close(advantages[[0, 2], 0], advantages[[0, 2], 1])
++        self.assertEqual(advantages[1, 1].item(), 0.0)
++
++    def test_single_action_has_finite_value_target_and_advantage(self):
++        advantages, returns = compute_gae_advantage_return(
++            torch.tensor([[1.0, 1.0]]),
++            torch.tensor([[0.5, 100.0]]),
++            torch.ones((1, 2)),
++            trajectory_uids=np.array(["single"]),
++            step_indices=np.array([0]),
++            gamma=0.99,
++            lam=1.0,
++        )
++        self.assertTrue(advantages.isfinite().all())
++        torch.testing.assert_close(returns, torch.full((1, 2), 2.0))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/verl/verl/trainer/ppo/core_algos.py b/verl/verl/trainer/ppo/core_algos.py
+index 4e1b729..a4b9ae4 100755
+--- a/verl/verl/trainer/ppo/core_algos.py
++++ b/verl/verl/trainer/ppo/core_algos.py
+@@ -1554,6 +1554,9 @@ def compute_value_loss(
+     response_mask: torch.Tensor,
+     cliprange_value: float,
+     loss_agg_mode: str = "token-mean",
++    *,
++    dp_size: int = 1,
++    batch_num_tokens: Optional[int] = None,
+ ):
+     """
+     Compute the clipped value-function loss for PPO.
+@@ -1573,6 +1576,10 @@ def compute_value_loss(
+             Clip range for value prediction updates.
+         loss_agg_mode (str, optional):
+             Aggregation mode for `agg_loss`. Defaults to "token-mean".
++        dp_size (int, optional):
++            Number of ranks that subsequently average their gradients.
++        batch_num_tokens (int, optional):
++            Number of valid loss positions across the full minibatch for token-mean aggregation.
+ 
+     Returns:
+         vf_loss (torch.FloatTensor):
+@@ -1584,7 +1591,13 @@ def compute_value_loss(
+     vf_losses1 = (vpreds - returns) ** 2
+     vf_losses2 = (vpredclipped - returns) ** 2
+     clipped_vf_losses = torch.max(vf_losses1, vf_losses2)
+-    vf_loss = 0.5 * agg_loss(loss_mat=clipped_vf_losses, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
++    vf_loss = 0.5 * agg_loss(
++        loss_mat=clipped_vf_losses,
++        loss_mask=response_mask,
++        loss_agg_mode=loss_agg_mode,
++        dp_size=dp_size,
++        batch_num_tokens=batch_num_tokens,
++    )
+     vf_clipfrac = verl_F.masked_mean(torch.gt(vf_losses2, vf_losses1).float(), response_mask)
+     return vf_loss, vf_clipfrac
+ 
+diff --git a/verl/verl/workers/actor/dp_actor.py b/verl/verl/workers/actor/dp_actor.py
+index b978af5..08a37d4 100755
+--- a/verl/verl/workers/actor/dp_actor.py
++++ b/verl/verl/workers/actor/dp_actor.py
+@@ -394,12 +394,38 @@ class DataParallelPPOActor(BasePPOActor):
+ 
+         return log_probs, entropys
+ 
++    @torch.no_grad()
++    def _capo_minibatch_statistics(self, micro_batches, temperature, calculate_entropy):
++        from arft.capo import action_ratio_statistics
++
++        device_id = get_device_id()
++        stats = torch.zeros(3, dtype=torch.float32, device=self.device_name)
++        # Replay the forward RNG stream in the gradient pass, including dropout.
++        rng_devices = [] if self.device_name == "cpu" else [device_id]
++        with torch.random.fork_rng(devices=rng_devices, device_type=self.device_name):
++            for micro_batch in micro_batches:
++                micro_batch = micro_batch.to(device_id)
++                model_inputs = {**micro_batch.batch, **micro_batch.non_tensor_batch}
++                _, log_prob = self._forward_micro_batch(model_inputs, temperature, calculate_entropy)
++                stats += action_ratio_statistics(
++                    model_inputs["old_log_probs"], log_prob, model_inputs["response_mask"]
++                )
++        if torch.distributed.is_initialized():
++            torch.distributed.all_reduce(stats)
++        if not torch.isfinite(stats).all():
++            raise ValueError("CAPO received nonfinite log-probabilities in a valid action.")
++        return stats
++
+     @GPUMemoryLogger(role="dp actor", logger=logger)
+     def update_policy(self, data: DataProto):
+         # make sure we are in training mode
+         self.actor_module.train()
+ 
+         temperature = data.meta_info["temperature"]  # temperature must be in the data.meta_info to avoid silent error
++        loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
++        is_capo = loss_mode == "capo"
++        if is_capo and self.use_ulysses_sp:
++            raise ValueError("CAPO requires FSDP without Ulysses sequence parallelism.")
+ 
+         select_keys = [
+             "responses",
+@@ -435,7 +461,17 @@ class DataParallelPPOActor(BasePPOActor):
+             "actor/pg_loss": 0.0,
+             "actor/kl_loss": 0.0,
+         }
+-        for _ in range(self.config.ppo_epochs):
++        capo_metric_sums = {
++            "actor/pg_clipfrac": 0.0,
++            "actor/capo/action_clip_fraction": 0.0,
++            "actor/capo/action_out_of_range_fraction": 0.0,
++            "actor/capo/action_log_ratio_mean": 0.0,
++        }
++        capo_local_actions = 0
++        capo_dp_size = torch.distributed.get_world_size() if is_capo and torch.distributed.is_initialized() else 1
++        policy_loss_fn = get_policy_loss_fn(loss_mode)
++        calculate_entropy = self.config.calculate_entropy or self.config.entropy_coeff != 0
++        for epoch_idx in range(self.config.ppo_epochs):
+             for batch_idx, mini_batch in enumerate(mini_batches):
+                 if self.config.use_dynamic_bsz:
+                     max_token_len = self.config.ppo_max_token_len_per_gpu * self.ulysses_sequence_parallel_size
+@@ -447,6 +483,15 @@ class DataParallelPPOActor(BasePPOActor):
+                     micro_batches = mini_batch.split(self.config.ppo_micro_batch_size_per_gpu)
+ 
+                 self.actor_optimizer.zero_grad()
++                if is_capo:
++                    log_ratio_sum, token_count, action_count = self._capo_minibatch_statistics(
++                        micro_batches, temperature, calculate_entropy
++                    )
++                    capo_global_actions = action_count.item()
++                    if capo_global_actions == 0:
++                        continue
++                    capo_batch_mean = log_ratio_sum / token_count
++                    capo_minibatch_index = epoch_idx * len(mini_batches) + batch_idx
+ 
+                 for micro_batch in micro_batches:
+                     micro_batch = micro_batch.to(get_device_id())
+@@ -459,9 +504,14 @@ class DataParallelPPOActor(BasePPOActor):
+                     entropy_coeff = self.config.entropy_coeff
+                     loss_agg_mode = self.config.loss_agg_mode
+ 
+-                    calculate_entropy = self.config.calculate_entropy or (entropy_coeff != 0)
+-
+-                    if self.config.use_dynamic_bsz:
++                    regularizer_kwargs = {}
++                    if is_capo:
++                        local_actions = response_mask.bool().any(dim=-1).sum().item()
++                        # FSDP averages gradients over ranks. Scale the local
++                        # mean so each valid action contributes equally.
++                        loss_scale_factor = local_actions * capo_dp_size / capo_global_actions
++                        regularizer_kwargs["global_batch_size"] = max(local_actions, 1)
++                    elif self.config.use_dynamic_bsz:
+                         loss_scale_factor = response_mask.shape[0] / self.config.ppo_mini_batch_size
+                     else:
+                         loss_scale_factor = 1 / self.gradient_accumulation
+@@ -475,22 +525,15 @@ class DataParallelPPOActor(BasePPOActor):
+                     if hasattr(self.config, "use_rollout_log_probs") and self.config.use_rollout_log_probs:
+                         old_log_prob = model_inputs["old_log_probs"]
+                     else:
+-                        if on_policy:
++                        if on_policy and not is_capo:
+                             old_log_prob = log_prob.detach()
+                         else:
+                             old_log_prob = model_inputs["old_log_probs"]
+ 
+-                    loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
+-                    # vanilla -> verl.trainer.ppo.core_algos.compute_policy_loss_vanilla
+-
+                     # Extract pre-computed rollout correction weights if present
+                     # Weights are computed centrally in trainer and added when algorithm.rollout_is=True
+                     rollout_is_weights = model_inputs.get("rollout_is_weights", None)
+ 
+-                    # gpg -> verl.trainer.ppo.core_algos.compute_policy_loss_gpg
+-                    # clip_cov -> verl.trainer.ppo.core_algos.compute_policy_loss_clip_cov
+-                    policy_loss_fn = get_policy_loss_fn(loss_mode)
+-
+                     # Compute policy loss (any function is expected to return 2 values)
+                     policy_loss_kwargs = dict(
+                         old_log_prob=old_log_prob,
+@@ -501,12 +544,19 @@ class DataParallelPPOActor(BasePPOActor):
+                         config=self.config,
+                         rollout_is_weights=rollout_is_weights,
+                     )
++                    if is_capo:
++                        policy_loss_kwargs["capo_batch_mean"] = capo_batch_mean
++                        policy_loss_kwargs["capo_minibatch_index"] = capo_minibatch_index
+                     pg_loss, pg_metrics = policy_loss_fn(**policy_loss_kwargs)
++                    if is_capo:
++                        capo_local_actions += local_actions
++                        for key in capo_metric_sums:
++                            capo_metric_sums[key] += pg_metrics.pop(key) * local_actions
+                     micro_batch_metrics.update(pg_metrics)
+ 
+-                    # Skip if using bypass_mode loss (metrics already computed in pg_metrics)
++                    # CAPO and bypass_mode report their own policy-ratio metrics.
+                     rollout_log_prob = model_inputs.get("rollout_log_probs", None)
+-                    if loss_mode != "bypass_mode" and rollout_log_prob is not None:
++                    if loss_mode not in ("bypass_mode", "capo") and rollout_log_prob is not None:
+                         # Compute metrics using CURRENT policy π_θ vs π_rollout
+                         # Tracks evolving off-policy gap as π_θ updates during mini-batch training
+                         from verl.trainer.ppo.rollout_corr_helper import compute_rollout_corr_metrics_from_logprobs
+@@ -520,7 +570,9 @@ class DataParallelPPOActor(BasePPOActor):
+ 
+                     policy_loss = pg_loss
+                     if calculate_entropy and entropy is not None:
+-                        entropy_agg = agg_loss(loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
++                        entropy_agg = agg_loss(
++                            loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode, **regularizer_kwargs
++                        )
+                         micro_batch_metrics["actor/entropy"] = entropy_agg.detach().item()
+                         if entropy_coeff != 0:
+                             policy_loss -= entropy_agg * entropy_coeff
+@@ -531,17 +583,15 @@ class DataParallelPPOActor(BasePPOActor):
+                         kld = kl_penalty(
+                             logprob=log_prob, ref_logprob=ref_log_prob, kl_penalty=self.config.kl_loss_type
+                         )
+-                        kl_loss = agg_loss(loss_mat=kld, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
++                        kl_loss = agg_loss(
++                            loss_mat=kld, loss_mask=response_mask, loss_agg_mode=loss_agg_mode, **regularizer_kwargs
++                        )
+ 
+                         policy_loss = policy_loss + kl_loss * self.config.kl_loss_coef
+                         metrics["actor/kl_loss"] += kl_loss.detach().item() * loss_scale_factor
+                         micro_batch_metrics["actor/kl_coef"] = self.config.kl_loss_coef
+ 
+-                    if self.config.use_dynamic_bsz:
+-                        # relative to the dynamic bsz
+-                        loss = policy_loss * loss_scale_factor
+-                    else:
+-                        loss = policy_loss * loss_scale_factor
++                    loss = policy_loss * loss_scale_factor
+                     if self.scaler is not None:
+                         self.scaler.scale(loss).backward()
+                     else:
+@@ -554,4 +604,11 @@ class DataParallelPPOActor(BasePPOActor):
+                 mini_batch_metrics = {"actor/grad_norm": grad_norm.detach().item()}
+                 append_to_dict(metrics, mini_batch_metrics)
+         self.actor_optimizer.zero_grad()
++        if is_capo:
++            totals = torch.tensor([capo_local_actions, *capo_metric_sums.values()], device=self.device_name)
++            if torch.distributed.is_initialized():
++                torch.distributed.all_reduce(totals)
++            count, *sums = totals.tolist()
++            metrics["actor/capo/valid_actions"] = count
++            metrics.update({key: total / max(count, 1) for key, total in zip(capo_metric_sums, sums, strict=True)})
+         return metrics
+diff --git a/verl/verl/workers/critic/dp_critic.py b/verl/verl/workers/critic/dp_critic.py
+index cc91a46..ee3f583 100755
+--- a/verl/verl/workers/critic/dp_critic.py
++++ b/verl/verl/workers/critic/dp_critic.py
+@@ -195,6 +195,7 @@ class DataParallelPPOCritic(BasePPOCritic):
+         metrics = {
+             "critic/vf_loss": 0.0,
+         }
++        is_capo = data.meta_info.get("capo_action_value_loss", False)
+ 
+         select_keys = ["input_ids", "responses", "response_mask", "attention_mask", "position_ids", "values", "returns"]
+         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
+@@ -218,6 +219,24 @@ class DataParallelPPOCritic(BasePPOCritic):
+                     micro_batches = mini_batch.split(self.config.ppo_micro_batch_size_per_gpu)
+ 
+                 self.critic_optimizer.zero_grad()
++                value_loss_kwargs = {"loss_agg_mode": self.config.loss_agg_mode}
++                if is_capo:
++                    # The only valid loss position is the value before an action.
++                    # FSDP averages rank gradients, so normalize across the whole
++                    # optimizer minibatch and allow ranks with no valid actions.
++                    action_count = mini_batch.batch["response_mask"].sum().to(get_device_id())
++                    dp_size = 1
++                    if torch.distributed.is_initialized():
++                        torch.distributed.all_reduce(action_count)
++                        dp_size = torch.distributed.get_world_size()
++                    global_actions = int(action_count.item())
++                    if global_actions == 0:
++                        continue
++                    value_loss_kwargs = {
++                        "loss_agg_mode": "token-mean",
++                        "batch_num_tokens": global_actions,
++                        "dp_size": dp_size,
++                    }
+ 
+                 for micro_batch in micro_batches:
+                     micro_batch = micro_batch.to(get_device_id())
+@@ -234,9 +253,12 @@ class DataParallelPPOCritic(BasePPOCritic):
+                         returns=returns,
+                         response_mask=response_mask,
+                         cliprange_value=self.config.cliprange_value,
+-                        loss_agg_mode=self.config.loss_agg_mode,
++                        **value_loss_kwargs,
+                     )
+-                    if self.config.use_dynamic_bsz:
++                    if is_capo:
++                        loss_scale_factor = 1
++                        loss = vf_loss
++                    elif self.config.use_dynamic_bsz:
+                         # relative to the dynamic bsz
+                         loss_scale_factor = response_mask.shape[0] / self.config.ppo_mini_batch_size
+                         loss = vf_loss * loss_scale_factor
+diff --git a/verl/verl/workers/fsdp_workers.py b/verl/verl/workers/fsdp_workers.py
+index 6cfa926..386c266 100755
+--- a/verl/verl/workers/fsdp_workers.py
++++ b/verl/verl/workers/fsdp_workers.py
+@@ -639,7 +639,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
+         # 3. init trainer and rollout random states
+         self.torch_random_states = get_torch_device().get_rng_state()
+         gen_dp_rank = rollout_device_mesh["dp"].get_local_rank()
+-        get_torch_device().manual_seed(gen_dp_rank + 1000)  # make sure all tp ranks have the same random states
++        repro_seed = int(os.environ.get("CAPO_REPRO_SEED", "0"))
++        # Use one RNG stream per data-parallel replica, shared by its TP ranks.
++        get_torch_device().manual_seed(repro_seed + gen_dp_rank + 1000)
+         self.gen_random_states = get_torch_device().get_rng_state()
+         get_torch_device().set_rng_state(self.torch_random_states)
+ 
